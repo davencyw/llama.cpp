@@ -2056,6 +2056,13 @@ struct clip_model_loader {
                         // flow_lm defaults, see pocket_tts/default_parameters.py
                         hparams.flow_n_step       = 1;
                         hparams.gen_eos_threshold = -4.0f;
+                        hparams.ffn_op            = FFN_GELU;
+                        // Phonon, see config.json in gradium/phonon-31m-en
+                        if (hparams.gen_model_variant == "phonon") {
+                            hparams.gen_eos_threshold = 4.0f;
+                            hparams.ffn_op            = FFN_GELU_ERF;
+                            hparams.flow_time_rms     = true;
+                        }
                     } break;
                 case PROJECTOR_TYPE_PADDLEOCR:
                     {
@@ -3251,6 +3258,7 @@ struct clip_model_loader {
                     model.gen_out_eos_w   = get_tensor(string_format(TN_A_GEN_OUT_EOS, "weight"));
                     model.gen_out_eos_b   = get_tensor(string_format(TN_A_GEN_OUT_EOS, "bias"));
                     model.gen_input_lin_w = get_tensor(string_format(TN_A_GEN_INPUT_LINEAR, "weight"));
+                    model.gen_input_lin_b = get_tensor(string_format(TN_A_GEN_INPUT_LINEAR, "bias"), false);
                     model.gen_emb_mean    = get_tensor(TN_A_GEN_EMB_MEAN);
                     model.gen_emb_std     = get_tensor(TN_A_GEN_EMB_STD);
 

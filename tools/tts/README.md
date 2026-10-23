@@ -59,3 +59,28 @@ The [upstream repository](https://huggingface.co/kyutai/pocket-tts) holds one co
 python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --outfile pocket-tts.gguf
 python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --mmproj --outfile mmproj-pocket-tts.gguf
 ```
+
+## Phonon
+
+[Phonon](https://huggingface.co/gradium/phonon-31m-en) models use the Pocket TTS pipeline. They have no voice encoder, so `--tts-speaker-file` is not supported. Instead, the converter stores the checkpoint's `default-voice.safetensors` in the GGUF, and the model always speaks with that voice.
+
+- `lang` is not used, the language is a property of the weights
+- The text is not normalized: write numbers, symbols and abbreviations as words for best results
+
+Example usage:
+
+```sh
+llama-tts -hf gradium/phonon-31m-en-llamacpp -p "Hello world" --output out.wav
+```
+
+To convert it yourself, keep the mmproj in F32, since the Mimi decoder loses quality in BF16:
+
+```sh
+python convert_hf_to_gguf.py path/to/phonon-31m-en --outfile phonon-31m-en.gguf
+python convert_hf_to_gguf.py path/to/phonon-31m-en --mmproj --outtype f32 --outfile mmproj-phonon-31m-en.gguf
+
+llama-tts -m phonon-31m-en.gguf \
+    -mm mmproj-phonon-31m-en.gguf \
+    -p "Hello world" \
+    --output out.wav
+```

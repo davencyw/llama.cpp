@@ -179,6 +179,7 @@ struct clip_hparams {
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
     int32_t mimi_tfm_context  = 0;      // attention window of the mimi transformers, in frames
     int32_t flow_n_step       = 1;      // lsd_decode steps
+    bool    flow_time_rms     = false;  // time embedding norm divides by the mean square, not the variance
 
     // qwen3tts code2wav
     int32_t wav_tfm_n_layer      = 0;
@@ -839,6 +840,7 @@ struct clip_model {
     ggml_tensor * gen_out_eos_w   = nullptr;
     ggml_tensor * gen_out_eos_b   = nullptr;
     ggml_tensor * gen_input_lin_w = nullptr; // latent -> backbone embd
+    ggml_tensor * gen_input_lin_b = nullptr; // summed conditioning added to every generated frame
     ggml_tensor * gen_emb_mean    = nullptr;
     ggml_tensor * gen_emb_std     = nullptr;
     ggml_tensor * gen_quant_out_w = nullptr; // latent -> decoder dim

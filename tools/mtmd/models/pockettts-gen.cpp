@@ -26,6 +26,10 @@ ggml_tensor * clip_graph_pockettts_gen::time_embed(const clip_flow_net::time_emb
     cur = build_mm(te.down_w, cur);
     cur = ggml_add(ctx0, cur, te.down_b);
 
+    if (hparams.flow_time_rms) {
+        return ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, 1e-5f), te.norm);
+    }
+
     // this "RMSNorm" divides by the unbiased variance, not the mean square
     // it also rescales the input, not the centered value, see _rms_norm() in mlp.py
     {
@@ -171,6 +175,9 @@ ggml_cgraph * clip_graph_pockettts_gen::build() {
 
         // the same latent, projected into the backbone's input space for the next step
         ggml_tensor * embd = build_mm(model.gen_input_lin_w, cur);
+        if (model.gen_input_lin_b) {
+            embd = ggml_add(ctx0, embd, model.gen_input_lin_b);
+        }
         cb(embd, "gen_embd", -1);
         ggml_build_forward_expand(gf, embd);
 
@@ -268,7 +275,7 @@ ggml_cgraph * clip_graph_pockettts_gen::build() {
 
         inp = cur;
         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
-        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, FFN_GELU, il);
+        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, hparams.ffn_op, il);
         cur = ggml_mul(ctx0, cur, layer.ls_2_w);
         cur = ggml_add(ctx0, cur, inp);
     }

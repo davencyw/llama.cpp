@@ -6,6 +6,17 @@
 void llama_model_pockettts::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
 
+    // pocket-tts uses the tanh approximation, Phonon the exact GELU
+    hparams.llm_ffn_op = LLM_FFN_GELU;
+    std::string hidden_act;
+    if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
+        if (hidden_act == "gelu") {
+            hparams.llm_ffn_op = LLM_FFN_GELU_ERF;
+        } else if (hidden_act != "gelu_pytorch_tanh") {
+            throw std::runtime_error("unsupported pocket-tts hidden activation: " + hidden_act);
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 6:  type = LLM_TYPE_109M; break;
         case 24: type = LLM_TYPE_335M; break;
@@ -116,7 +127,7 @@ llama_model_pockettts::graph::graph(const llama_model & model, const llm_graph_p
                     NULL,                      NULL, NULL,
                     model.layers[il].ffn_down, NULL, NULL,
                     NULL,
-                    LLM_FFN_GELU, LLM_FFN_SEQ, il);
+                    hparams.llm_ffn_op, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
         }
 

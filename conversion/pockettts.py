@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any, Iterable, TYPE_CHECKING
@@ -9,7 +10,7 @@ import torch
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import ModelBase, MmprojModel, SentencePieceTokenTypes, TextModel, gguf, logger
+from .base import LazyTorchTensor, ModelBase, MmprojModel, SentencePieceTokenTypes, TextModel, gguf, logger
 
 # Pocket TTS is a CALM: the backbone conditions a flow-matching decoder that generates one
 # continuous 32-d latent per frame. There is no codebook in this model.
@@ -26,6 +27,13 @@ from .base import ModelBase, MmprojModel, SentencePieceTokenTypes, TextModel, gg
 #   flow_lm.transformer         --> mapped to normal libllama text model (autoregressive)
 #   flow_lm.flow_net + out_eos  --> MTMD_GEN_PROCESS_TYPE_GEN_CODE
 #   mimi decoder                --> MTMD_GEN_PROCESS_TYPE_GEN_WAV
+#
+# Phonon (gradium/phonon-*) is a pocket-tts descendant, converted by the same classes:
+# - it ships a config.json, it uses exact (erf) GELU and a plain RMS norm in the flow net time embedding
+# - its conditioners are summed into one vector added to every generated frame, they are folded
+#   into an input_linear bias at their default values
+# - it has no mimi encoder, so no voice cloning; default-voice.safetensors is projected here and
+#   stored as rows of the embedding table, used when no speaker reference is given
 
 # indices into mimi.encoder.model / mimi.decoder.model for stage i, see SEANetEncoder/SEANetDecoder
 _ENC_RES_IDX   = lambda i: 1 + 3 * i  # noqa: E731
@@ -37,6 +45,11 @@ _N_SEANET_STAGES = 3
 _SAMPLE_RATE = 24000
 
 
+_PHONON_TEXT_EMBD = "flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"
+_PHONON_SPEAKER_PROJ = "flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight"
+_PHONON_CONDITION_DEFAULTS = {"num_speakers": "1", "duration_delta": "0"}
+
+
 def _tensor_shapes(dir_model: Path) -> dict[str, tuple[int, ...]]:
     part_names = ModelBase.get_model_part_names(dir_model, "model", ".safetensors")
     if len(part_names) != 1:
@@ -45,14 +58,71 @@ def _tensor_shapes(dir_model: Path) -> dict[str, tuple[int, ...]]:
         return {name: tuple(part[name].shape) for name in part.keys()}
 
 
+def _load_phonon_config(dir_model: Path) -> dict[str, Any]:
+    with open(dir_model / "config.json", encoding="utf-8") as f:
+        config = json.load(f)
+    # these are hardcoded for the "phonon" variant on the C++ side
+    expected = {
+        "flow_lm.gelu":           (config["flow_lm"].get("gelu"), "erf"),
+        "flow_lm.time_rms_norm":  (config["flow_lm"].get("time_rms_norm"), "rms"),
+        "mimi.gelu":              (config["mimi"].get("gelu"), "erf"),
+        "mimi.ratios":            (config["mimi"]["ratios"], [6, 5, 4]),
+        "eos_threshold":          (config["eos_threshold"], 4.0),
+        "lsd_decode_steps":       (config["lsd_decode_steps"], 1),
+    }
+    for key, (value, want) in expected.items():
+        if value != want:
+            raise ValueError(f"unsupported Phonon checkpoint: {key} is {value!r}, expected {want!r}")
+    for cond in config.get("conditioners", []):
+        if cond["name"] not in _PHONON_CONDITION_DEFAULTS or cond["name"] not in config["fuser"]["sum"]:
+            raise ValueError(f"unsupported Phonon conditioner {cond['name']!r}")
+    return config
+
+
+def _phonon_frame_bias(config: dict[str, Any], tensors: dict[str, Any]) -> Tensor | None:
+    # sum of the conditioners at their default values, see Conditioners::sum in xn-ptts
+    bias = None
+    for cond in config.get("conditioners", []):
+        name = cond["name"]
+        prefix = f"flow_lm.condition_provider.conditioners.{name}."
+        value = _PHONON_CONDITION_DEFAULTS[name]
+        if cond["type"] == "lut":
+            emb = tensors[prefix + "embed.weight"]().float()[cond["lut"]["possible_values"].index(value)]
+        else:
+            c = cond["continuous"]
+            half = c["dim"] // 2
+            exponent = torch.arange(half, dtype=torch.float32) / (half - 1)
+            phase = c["scale_factor"] * float(value) / c["max_period"] ** exponent
+            emb = torch.cat([phase.cos(), phase.sin()])
+        if prefix + "output_proj.weight" in tensors:
+            emb = torch.nn.functional.linear(emb, tensors[prefix + "output_proj.weight"]().float())
+        bias = emb if bias is None else bias + emb
+    return bias
+
+
+def _phonon_voice_frames(dir_model: Path) -> int:
+    path = dir_model / "default-voice.safetensors"
+    if not path.is_file():
+        return 0
+    with gguf.utility.SafetensorsLocal(path) as voice:
+        return voice["speaker_wavs"].shape[-1]
+
+
 @ModelBase.register_hparams_loader(lambda dir_model: "flow_lm.bos_emb" in _tensor_shapes(dir_model))
 def _load_hparams(dir_model: Path) -> dict[str, Any]:
     logger.info("gguf: detected pocket-tts checkpoint, deriving hparams from tensor shapes")
     shapes = _tensor_shapes(dir_model)
-    n_vocab, n_embd = shapes["flow_lm.conditioner.embed.weight"]
+    phonon = _PHONON_TEXT_EMBD in shapes
+    config = _load_phonon_config(dir_model) if phonon else None
+    n_vocab, n_embd = shapes[_PHONON_TEXT_EMBD if phonon else "flow_lm.conditioner.embed.weight"]
     n_layer = sum(1 for name in shapes if re.fullmatch(r"flow_lm\.transformer\.layers\.\d+\.norm1\.weight", name))
-    n_layer_a = sum(1 for name in shapes if re.fullmatch(r"mimi\.encoder_transformer\.transformer\.layers\.\d+\.norm1\.weight", name))
-    n_embd_a = shapes["mimi.encoder_transformer.transformer.layers.0.norm1.weight"][0]
+    # Phonon has no mimi encoder, its decoder transformer has the same shape
+    tfm = "decoder" if phonon else "encoder"
+    n_layer_a = sum(1 for name in shapes if re.fullmatch(rf"mimi\.{tfm}_transformer\.transformer\.layers\.\d+\.norm1\.weight", name))
+    n_embd_a = shapes[f"mimi.{tfm}_transformer.transformer.layers.0.norm1.weight"][0]
+    n_extra = 2 if "flow_lm.bos_before_voice" in shapes else 1
+    if phonon:
+        n_extra += _phonon_voice_frames(dir_model)
     return {
         "architectures": ["PocketTTSModel"],
         "model_type": "pockettts",
@@ -64,20 +134,21 @@ def _load_hparams(dir_model: Path) -> dict[str, Any]:
         # not in the checkpoint, but every released variant uses head_dim 64
         "num_attention_heads": n_embd // 64,
         # extra rows for the learned input vectors, see _embd_table()
-        "vocab_size": n_vocab + (2 if "flow_lm.bos_before_voice" in shapes else 1),
+        "vocab_size": n_vocab + n_extra,
         "rope_theta": 10000.0,
         "layer_norm_eps": 1e-5,
         "audio_config": {
             "num_hidden_layers": n_layer_a,
             "hidden_size": n_embd_a,
-            "intermediate_size": shapes["mimi.encoder_transformer.transformer.layers.0.linear1.weight"][0],
+            "intermediate_size": shapes[f"mimi.{tfm}_transformer.transformer.layers.0.linear1.weight"][0],
             "num_attention_heads": n_embd_a // 64,
         },
+        "phonon_config": config,
     }
 
 
 @ModelBase.register("PocketTTSModel")
-# [TAG_HF_EXAMPLE_MISSING] model is gated, and the checkpoint requires cd to subdir, not supported here
+@ModelBase.example("gradium/phonon-31m-en")
 class PocketTTSModel(TextModel):
     model_arch = gguf.MODEL_ARCH.POCKETTTS
 
@@ -119,11 +190,16 @@ class PocketTTSModel(TextModel):
         self.gguf_writer.add_add_bos_token(False)
         self.gguf_writer.add_add_eos_token(False)
 
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if self.hparams["phonon_config"] is not None:
+            self.gguf_writer.add_hidden_act("gelu")
+
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if not name.startswith("flow_lm."):
             return  # mimi and the flow net go to the mmproj
 
-        if name == "flow_lm.conditioner.embed.weight":
+        if name in ("flow_lm.conditioner.embed.weight", _PHONON_TEXT_EMBD):
             yield (self.format_tensor_name(gguf.MODEL_TENSOR.TOKEN_EMBD), self._embd_table(data_torch))
             return
 
@@ -157,25 +233,37 @@ class PocketTTSModel(TextModel):
         names = ["<|pad|>"]
         if "flow_lm.bos_before_voice" in self.model_tensors:
             names.append("<|bos_before_voice|>")
+        if self.hparams["phonon_config"] is not None:
+            names += [f"<|default_voice_{i}|>" for i in range(_phonon_voice_frames(self.dir_model))]
         names.append("<|audio_bos|>")
         return names
 
     def _embd_table(self, embed: Tensor) -> Tensor:
-        rows = [embed]
+        # f32, so the computed rows below are not rounded to the checkpoint's dtype
+        rows = [embed.float()]
         if "flow_lm.bos_before_voice" in self.model_tensors:
-            rows.append(self.model_tensors["flow_lm.bos_before_voice"]().reshape(1, -1).to(embed.dtype))
+            rows.append(self.model_tensors["flow_lm.bos_before_voice"]().reshape(1, -1).float())
+
+        config = self.hparams["phonon_config"]
+        if config is not None and _phonon_voice_frames(self.dir_model) > 0:
+            # the voice is speaker latents [1, C, T], projected to one row per frame
+            with gguf.utility.SafetensorsLocal(self.dir_model / "default-voice.safetensors") as voice:
+                latents = LazyTorchTensor.from_local_tensor(voice["speaker_wavs"])
+            speaker_proj = self.model_tensors[_PHONON_SPEAKER_PROJ]().float()
+            rows.append(torch.nn.functional.linear(latents[0].float().transpose(0, 1), speaker_proj))
 
         # bos_emb is a latent, it only enters the backbone through input_linear
         bos_emb = self.model_tensors["flow_lm.bos_emb"]()
         input_linear = self.model_tensors["flow_lm.input_linear.weight"]()
-        audio_bos = torch.nn.functional.linear(bos_emb.float(), input_linear.float()).reshape(1, -1)
-        rows.append(audio_bos.to(embed.dtype))
+        bias = _phonon_frame_bias(config, self.model_tensors) if config is not None else None
+        audio_bos = torch.nn.functional.linear(bos_emb.float(), input_linear.float(), bias).reshape(1, -1)
+        rows.append(audio_bos)
 
         return torch.cat(rows, dim=0)
 
 
 @ModelBase.register("PocketTTSModel")
-# [TAG_HF_EXAMPLE_MISSING] model is gated, and the checkpoint requires cd to subdir, not supported here
+@ModelBase.example("gradium/phonon-31m-en")
 class PocketTTSMmprojModel(MmprojModel):
     has_audio_encoder = True
     has_vision_encoder = False
@@ -197,19 +285,21 @@ class PocketTTSMmprojModel(MmprojModel):
     def set_gguf_parameters(self):
         self.gguf_writer.add_file_type(self.ftype)
         assert self.hparams_audio is not None
+        phonon = self.global_config["phonon_config"] is not None
 
         # voice-prompt encoder: mimi encoder + speaker_proj
-        self.gguf_writer.add_clip_has_audio_encoder(True)
-        # note: the 24kHz sample rate is hardcoded on the clip.cpp side, like the other audio models
-        self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.POCKETTTS_SPKENC)
-        self.gguf_writer.add_audio_projection_dim(self.n_embd_text)
-        self.gguf_writer.add_audio_block_count(self.hparams_audio["num_hidden_layers"])
-        self.gguf_writer.add_audio_embedding_length(self.hparams_audio["hidden_size"])
-        self.gguf_writer.add_audio_feed_forward_length(self.hparams_audio["intermediate_size"])
-        self.gguf_writer.add_audio_head_count(self.hparams_audio["num_attention_heads"])
-        self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
-        # mimi convolves the waveform directly, it is passed around as a 1-row "mel"
-        self.gguf_writer.add_audio_num_mel_bins(1)
+        if not phonon:
+            self.gguf_writer.add_clip_has_audio_encoder(True)
+            # note: the 24kHz sample rate is hardcoded on the clip.cpp side, like the other audio models
+            self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.POCKETTTS_SPKENC)
+            self.gguf_writer.add_audio_projection_dim(self.n_embd_text)
+            self.gguf_writer.add_audio_block_count(self.hparams_audio["num_hidden_layers"])
+            self.gguf_writer.add_audio_embedding_length(self.hparams_audio["hidden_size"])
+            self.gguf_writer.add_audio_feed_forward_length(self.hparams_audio["intermediate_size"])
+            self.gguf_writer.add_audio_head_count(self.hparams_audio["num_attention_heads"])
+            self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
+            # mimi convolves the waveform directly, it is passed around as a 1-row "mel"
+            self.gguf_writer.add_audio_num_mel_bins(1)
 
         # generation: flow-matching decoder + mimi decoder
         # the SEANet and flow net hparams are constant across the family, clip.cpp holds them
@@ -222,7 +312,7 @@ class PocketTTSMmprojModel(MmprojModel):
         self.gguf_writer.add_gen_audio_head_count(self.hparams_audio["num_attention_heads"])
         self.gguf_writer.add_gen_audio_attention_layernorm_eps(1e-5)
 
-        self.gguf_writer.add_gen_audio_model_variant(self.dir_model.name)
+        self.gguf_writer.add_gen_audio_model_variant("phonon" if phonon else self.dir_model.name)
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
         del name, bid, n_dims
@@ -245,6 +335,9 @@ class PocketTTSMmprojModel(MmprojModel):
             return
         if name == "flow_lm.input_linear.weight":
             yield (self.format_tensor_name(T.A_GEN_INPUT_LINEAR), data_torch)
+            config = self.global_config["phonon_config"]
+            if config is not None and (bias := _phonon_frame_bias(config, self.model_tensors)) is not None:
+                yield (self.format_tensor_name(T.A_GEN_INPUT_LINEAR, suffix=".bias"), bias)
             return
         if name == "flow_lm.emb_mean":
             yield (self.format_tensor_name(T.A_GEN_EMB_MEAN, suffix=""), data_torch)

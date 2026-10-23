@@ -506,11 +506,12 @@ private:
 
 // settings that only live in the reference's per-pack yaml, not in the checkpoint
 // the english packs share the same shapes and tokenizer, but disagree on these
-// all three are 0 / false when the pack does not tune them, the model default is then used
+// the first three are 0 / false when the pack does not tune them, the model default is then used
 struct pockettts_pack_settings {
     float temp             = 0.0f;
     int   frames_after_eos = 0;
     bool  pad_short_text   = false;
+    int   tail_pad         = 2; // added to the guessed tail, see arm_chunk_budget()
 };
 
 static pockettts_pack_settings pockettts_pack(const char * variant) {
@@ -519,6 +520,8 @@ static pockettts_pack_settings pockettts_pack(const char * variant) {
         { "english_2026-01", { 0.7f, 0, true  } },
         { "english_2026-04", { 0.3f, 0, false } },
         { "french_24l",      { 0.7f, 8, false } },
+        // https://github.com/gradium-ai/xn-ptts, prepare_text_prompt() and EosPolicy
+        { "phonon",          { 0.3f, 0, false, 1 } },
     };
     auto it = packs.find(variant ? variant : "");
     if (it == packs.end()) {
@@ -570,6 +573,10 @@ public:
         if (inp->speaker_ref) {
             if (!encode_speaker(inp->speaker_ref, voice)) {
                 return 1;
+            }
+        } else {
+            for (int i = 0; i < n_default_voice; i++) {
+                push_embd_row(voice, default_voice + i);
             }
         }
 
@@ -779,6 +786,17 @@ private:
             LOG_ERR("mtmd_helper_gen_audio: missing <|audio_bos|> in vocab\n");
             return false;
         }
+        // a voice baked in by the converter, one embedding row per frame, used without speaker_ref
+        default_voice   = find_special_token(vocab, "<|default_voice_0|>");
+        n_default_voice = 0;
+        if (default_voice != LLAMA_TOKEN_NULL) {
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            while (default_voice + n_default_voice < n_vocab &&
+                   llama_vocab_get_text(vocab, default_voice + n_default_voice) ==
+                   "<|default_voice_" + std::to_string(n_default_voice) + "|>") {
+                n_default_voice++;
+            }
+        }
         const uint32_t n_tok_embd = llama_model_get_tok_embd(model, nullptr);
         if (n_tok_embd == 0) {
             LOG_ERR("mtmd_helper_gen_audio: model has no token embeddings\n");
@@ -884,7 +902,7 @@ private:
         const int n_tok = (int) chunks[idx].size();
         chunk_budget = (int) std::ceil((n_tok / 3.0 + 2.0) * frame_rate);
         // the pack may pin the tail, else the reference guesses it from the word count
-        frames_after_eos = pack.frames_after_eos > 0 ? pack.frames_after_eos : (n_tok <= 6 ? 5 : 3);
+        frames_after_eos = pack.frames_after_eos > 0 ? pack.frames_after_eos : (n_tok <= 6 ? 3 : 1) + pack.tail_pad;
         step_idx = 0;
         eos_step = -1;
     }
@@ -1041,6 +1059,8 @@ private:
     bool specials_ok = false;
     llama_token bos_before_voice = LLAMA_TOKEN_NULL;
     llama_token audio_bos        = LLAMA_TOKEN_NULL;
+    llama_token default_voice    = LLAMA_TOKEN_NULL;
+    int         n_default_voice  = 0;
     std::vector<float> tok_embd;
 
     llama_seq_id seq_id = 0;

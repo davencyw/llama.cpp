@@ -111,6 +111,12 @@ class PhononTTSMmprojModel(_PhononTensors, PocketTTSMmprojModel):
         # a voice is speaker_wavs [1, n_embd_spk, n_frames], the backbone takes it through speaker_wavs.output_proj
         paths = {"default": self.dir_model / "default-voice.safetensors"}
         paths.update({path.stem: path for path in sorted((self.dir_model / "voices").glob("*.safetensors"))})
+        # gradium/phonon-voices names its files by voice ID, voices.jsonl gives each one its name (e.g. Zoey)
+        catalog = self.dir_model / "voices.jsonl"
+        if catalog.is_file():
+            with open(catalog, encoding="utf-8") as f:
+                names = {entry["filename"]: entry["name"] for entry in map(json.loads, f) if "name" in entry}
+            paths = {names.get(f"voices/{path.name}", name): path for name, path in paths.items()}
         paths = {name: path for name, path in paths.items() if path.is_file()}
         if not paths:
             return

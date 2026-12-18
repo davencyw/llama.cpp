@@ -92,7 +92,7 @@ python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --mmproj --out
 [Phonon](https://huggingface.co/collections/gradium/phonon) from Gradium is built on Pocket TTS and uses the same pipeline. There is no voice encoder, so a voice is selected with `--tts-voice`.
 
 Available params:
-- `--tts-voice` selects one of the voices stored in the mmproj. The converter always stores `default-voice.safetensors` as `default`, and also every `voices/<name>.safetensors` placed in the model directory (e.g. downloaded from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices))
+- `--tts-voice` selects one of the voices stored in the mmproj. The converter always stores `default-voice.safetensors` as `default`, and also every `voices/<name>.safetensors` placed in the model directory (e.g. downloaded from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices)). A voice is named by its file name, or by its name in a `voices.jsonl` placed next to `voices/`, as in that repository (e.g. `--tts-voice Zoey`)
 - `--tts-speaker-file` is not supported
 - Note: `lang` is not used, the language is a property of the weights. The text is not normalized (numbers, dates, ...), unlike the official runtime
 

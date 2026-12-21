@@ -265,6 +265,9 @@ ggml_tensor * mtmd_graph_pockettts_seanet::mimi_decode(ggml_tensor * x, int n_he
     cb(cur, "mimi_upsample", -1);
 
     cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
+    if (model.gen_tfm_in_proj_w) {
+        cur = build_mm(model.gen_tfm_in_proj_w, cur);
+    }
     cur = transformer(cur, model.gen_tfm_layers, n_head, eps);
     cb(cur, "mimi_dec_tfm", -1);
 

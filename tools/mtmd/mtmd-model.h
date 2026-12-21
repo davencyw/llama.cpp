@@ -233,6 +233,7 @@ struct mtmd_hparams {
     int32_t mimi_tfm_context  = 0;      // attention window of the mimi transformers, in frames
     int32_t flow_n_step       = 1;      // lsd_decode steps
     bool    flow_time_rms_norm = false; // phonon: plain RMSNorm at the end of the time embedding
+    bool    flow_drifting      = false; // phonon: one flow net evaluation without time conditions gives the latent
 
     // qwen3tts code2wav
     int32_t wav_tfm_n_layer      = 0;
@@ -1582,6 +1583,7 @@ struct mtmd_model {
     ggml_tensor * gen_quant_out_w = nullptr; // latent -> decoder dim
     ggml_tensor * gen_upsample_w  = nullptr; // depthwise convtr, frame rate -> encoder frame rate
     std::vector<mtmd_layer> gen_tfm_layers; // mimi decoder_transformer
+    ggml_tensor * gen_tfm_in_proj_w = nullptr; // optional, decoder dim -> mimi transformer dim
 
     // chatterbox flow encoder, cfm estimator, hift vocoder, s3 tokenizer and CAMPPlus speaker encoder
     mtmd_chatterbox cbx;

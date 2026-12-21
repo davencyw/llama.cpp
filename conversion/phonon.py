@@ -44,7 +44,7 @@ def _load_hparams(dir_model: Path) -> dict[str, Any]:
     mimi = config["mimi"]
     if mimi["ratios"] != [6, 5, 4] or mimi["transformer_context"] != 250 or mimi["frame_rate"] != 12.5:
         raise NotImplementedError("unsupported mimi decoder")
-    if config["flow_head_config"].get("flow_type", "lsd") != "lsd":
+    if config["flow_head_config"].get("flow_type", "lsd") not in ("lsd", "drifting"):
         raise NotImplementedError(f"unsupported flow head {config['flow_head_config']['flow_type']!r}")
 
     return {
@@ -102,6 +102,7 @@ class PhononTTSMmprojModel(_PhononTensors, PocketTTSMmprojModel):
         super().set_gguf_parameters()
         self.gguf_writer.add_gen_audio_eos_threshold(self.global_config["eos_threshold"])
         self.gguf_writer.add_gen_audio_flow_time_rms_norm(self.global_config["flow_lm"].get("time_rms_norm") == "rms")
+        self.gguf_writer.add_gen_audio_flow_drifting(self.global_config["flow_head_config"].get("flow_type", "lsd") == "drifting")
         self.gguf_writer.add_gen_audio_default_voice("default")
 
     def gen_model_variant(self) -> str:
@@ -125,4 +126,8 @@ class PhononTTSMmprojModel(_PhononTensors, PocketTTSMmprojModel):
         if name == "flow_lm.input_linear.weight":
             cond = _condition(self.model_tensors, self.global_config)
             yield (self.format_tensor_name(gguf.MODEL_TENSOR.A_GEN_INPUT_LINEAR, suffix=".bias"), cond)
+        if name == "mimi.decoder_transformer.input_proj.weight":
+            # the small mimi: its transformer is narrower than the decoder dim
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.A_GEN_WAV_TFM_IN_PROJ), data_torch)
+            return
         yield from super().modify_tensors(data_torch, name, bid)

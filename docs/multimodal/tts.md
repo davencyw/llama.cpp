@@ -91,6 +91,8 @@ python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --mmproj --out
 
 [Phonon](https://huggingface.co/collections/gradium/phonon) from Gradium is built on Pocket TTS and uses the same pipeline. There is no voice encoder, so a voice is selected with `--tts-voice`.
 
+The small checkpoints ([phonon-13m-en](https://huggingface.co/gradium/phonon-13m-en), [phonon-6.8m-en](https://huggingface.co/gradium/phonon-6.8m-en)) are supported too: their flow head turns the noise into the latent in one evaluation, without time conditions, and their Mimi transformer is narrower than the decoder dim. [phonon-4.5m-en-9voices](https://huggingface.co/gradium/phonon-4.5m-en-9voices) is not supported yet.
+
 Available params:
 - `--tts-voice` selects one of the voices stored in the mmproj. The converter always stores `default-voice.safetensors` as `default`, and also every `voices/<name>.safetensors` placed in the model directory (e.g. downloaded from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices))
 - `--tts-speaker-file` is not supported

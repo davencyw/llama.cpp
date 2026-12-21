@@ -1232,6 +1232,7 @@ struct mtmd_model_loader {
                         // derived models (phonon) set these
                         get_f32(KEY_GEN_AUDIO_EOS_THRESHOLD,       hparams.gen_eos_threshold,  false);
                         get_bool(KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM, hparams.flow_time_rms_norm, false);
+                        get_bool(KEY_GEN_AUDIO_FLOW_DRIFTING,      hparams.flow_drifting,      false);
                     } break;
                 case PROJECTOR_TYPE_MOSHI:
                 case PROJECTOR_TYPE_MOSHI_GEN:
@@ -2899,7 +2900,8 @@ struct mtmd_model_loader {
                     flow.final_proj_w = get_tensor(mtmd_format(TN_A_GEN_FLOW_FINAL_PROJ, "weight"));
                     flow.final_proj_b = get_tensor(mtmd_format(TN_A_GEN_FLOW_FINAL_PROJ, "bias"));
 
-                    flow.time.resize(2);
+                    // a drifting flow head has no time conditions
+                    flow.time.resize(hparams.flow_drifting ? 0 : 2);
                     for (size_t i = 0; i < flow.time.size(); i++) {
                         auto & t = flow.time[i];
                         t.freqs  = get_tensor(mtmd_format(TN_A_GEN_FLOW_TIME_FREQS, (int) i));
@@ -2938,6 +2940,8 @@ struct mtmd_model_loader {
                     // mimi decoder
                     model.gen_quant_out_w = get_tensor(mtmd_format(TN_A_GEN_WAV_QUANT_OUT, "weight"));
                     load_mimi_decoder(hparams.n_layer);
+                    // a mimi transformer narrower than the decoder dim projects its input
+                    model.gen_tfm_in_proj_w = get_tensor(mtmd_format(TN_A_GEN_WAV_TFM_IN_PROJ, "weight"), false);
 
                     for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
                         const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);

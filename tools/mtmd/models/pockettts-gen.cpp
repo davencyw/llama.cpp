@@ -51,14 +51,16 @@ ggml_tensor * mtmd_graph_pockettts_gen::flow_forward(ggml_tensor * cond, ggml_te
     ggml_tensor * cur = build_mm(flow.input_proj_w, x);
     cur = ggml_add(ctx0, cur, flow.input_proj_b);
 
+    ggml_tensor * y = build_mm(flow.cond_embd_w, cond);
+    y = ggml_add(ctx0, y, flow.cond_embd_b);
+
     // the two time conditions are averaged, then added to the projected backbone state
-    ggml_tensor * ts = ggml_add(ctx0, time_embed(flow.time[0], s), time_embed(flow.time[1], t));
-    ts = ggml_scale(ctx0, ts, 1.0f / (float) flow.time.size());
-
-    ggml_tensor * c = build_mm(flow.cond_embd_w, cond);
-    c = ggml_add(ctx0, c, flow.cond_embd_b);
-
-    ggml_tensor * y = ggml_add(ctx0, ts, c);
+    // a drifting head has none, it is conditioned on the backbone state alone
+    if (!flow.time.empty()) {
+        ggml_tensor * ts = ggml_add(ctx0, time_embed(flow.time[0], s), time_embed(flow.time[1], t));
+        ts = ggml_scale(ctx0, ts, 1.0f / (float) flow.time.size());
+        y = ggml_add(ctx0, ts, y);
+    }
     cb(y, "flow_cond", -1);
 
     const int64_t n_ch = flow.blocks.empty() ? 0 : flow.blocks[0].norm_w->ne[0];
@@ -158,13 +160,18 @@ ggml_cgraph * mtmd_graph_pockettts_gen::build() {
         ggml_set_name(noise, "inp_noise");
         ggml_set_input(noise);
 
-        // lsd_decode: integrate the velocity field from the noise sample
         ggml_tensor * cur = noise;
-        for (int i = 0; i < n_step; i++) {
-            const float s = (float) i / (float) n_step;
-            const float t = (float) (i + 1) / (float) n_step;
-            ggml_tensor * v = flow_forward(h_state, cur, s, t);
-            cur = ggml_add(ctx0, cur, ggml_scale(ctx0, v, 1.0f / (float) n_step));
+        if (hparams.flow_drifting) {
+            // a drifting head maps the noise sample to the latent in one evaluation
+            cur = flow_forward(h_state, noise, 0.0f, 0.0f);
+        } else {
+            // lsd_decode: integrate the velocity field from the noise sample
+            for (int i = 0; i < n_step; i++) {
+                const float s = (float) i / (float) n_step;
+                const float t = (float) (i + 1) / (float) n_step;
+                ggml_tensor * v = flow_forward(h_state, cur, s, t);
+                cur = ggml_add(ctx0, cur, ggml_scale(ctx0, v, 1.0f / (float) n_step));
+            }
         }
         cb(cur, "flow_latent", -1);
 

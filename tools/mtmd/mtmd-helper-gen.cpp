@@ -658,8 +658,18 @@ public:
             return 1;
         }
 
+        // a voice without a prompt is a condition row, added to the audio BOS and to every generated latent
+        voice_cond.clear();
+        if (inp->speaker_ref && mtmd_bitmap_is_voice(inp->speaker_ref)) {
+            const std::string name = std::string("voice_cond.") + mtmd_bitmap_get_id(inp->speaker_ref);
+            if (mtmd_gen_audio_read_tensor(mctx, name.c_str(), nullptr, 0) == (size_t) n_embd) {
+                voice_cond.resize(n_embd);
+                mtmd_gen_audio_read_tensor(mctx, name.c_str(), voice_cond.data(), voice_cond.size());
+            }
+        }
+
         std::vector<float> voice;
-        if (inp->speaker_ref) {
+        if (inp->speaker_ref && voice_cond.empty()) {
             if (!encode_speaker(inp->speaker_ref, voice)) {
                 return 1;
             }
@@ -707,7 +717,7 @@ public:
         for (llama_token t : chunks[0]) {
             push_embd_row(prompt_embd_buf, t);
         }
-        push_embd_row(prompt_embd_buf, audio_bos);
+        push_audio_bos(prompt_embd_buf);
         arm_chunk_budget(0);
 
         n_prompt = (int) (prompt_embd_buf.size() / (size_t) n_e);
@@ -788,7 +798,13 @@ public:
             }
         }
 
-        decode_embd_batch batch_embd(out.embd, 1, 1, n_embd);
+        const float * embd = out.embd;
+        if (!voice_cond.empty()) {
+            gen_embd_buf.assign(out.embd, out.embd + n_embd);
+            add_voice_cond(gen_embd_buf.data());
+            embd = gen_embd_buf.data();
+        }
+        decode_embd_batch batch_embd(embd, 1, 1, n_embd);
         batch_embd.set_position_normal(pos, seq_id);
         batch_embd.logits[0] = 1;
         pos++;
@@ -885,6 +901,20 @@ private:
         GGML_ASSERT(n_embd > 0 && n_tok_embd % (uint32_t) n_embd == 0);
         specials_ok = true;
         return true;
+    }
+
+    void add_voice_cond(float * row) const {
+        for (size_t i = 0; i < voice_cond.size(); i++) {
+            row[i] += voice_cond[i];
+        }
+    }
+
+    // the audio BOS gets the conditions like the generated latents
+    void push_audio_bos(std::vector<float> & dst) const {
+        push_embd_row(dst, audio_bos);
+        if (!voice_cond.empty()) {
+            add_voice_cond(dst.data() + dst.size() - (size_t) n_embd);
+        }
     }
 
     // the table can be shorter than the vocab, so bound the row lookup
@@ -1010,7 +1040,7 @@ private:
         for (llama_token t : chunks[chunk_idx]) {
             push_embd_row(prompt_embd_buf, t);
         }
-        push_embd_row(prompt_embd_buf, audio_bos);
+        push_audio_bos(prompt_embd_buf);
         arm_chunk_budget(chunk_idx);
 
         const int n_rows = (int) (prompt_embd_buf.size() / (size_t) n_e);
@@ -1117,6 +1147,8 @@ private:
     llama_token bos_before_voice = LLAMA_TOKEN_NULL;
     llama_token audio_bos        = LLAMA_TOKEN_NULL;
     std::vector<float> tok_embd;
+    std::vector<float> voice_cond;   // condition row of a voice without a prompt, empty otherwise
+    std::vector<float> gen_embd_buf; // a generated latent's row with voice_cond added
 
     llama_seq_id seq_id = 0;
     int pos = 0;

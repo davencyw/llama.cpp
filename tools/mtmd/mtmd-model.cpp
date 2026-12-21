@@ -2945,6 +2945,17 @@ struct mtmd_model_loader {
 
                     for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
                         const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
+                        if (strncmp(name, "voice_cond.", 11) == 0) {
+                            // a voice without a prompt: a row added to the audio BOS and to every generated latent,
+                            // the audio pipeline reads it, see mtmd_gen_audio_read_tensor()
+                            const ggml_tensor * t = ggml_get_tensor(ctx_meta.get(), name);
+                            if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) != 1 || t->ne[0] != model.gen_input_lin_w->ne[1]) {
+                                throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name));
+                            }
+                            model.cbx_tensors[name] = get_tensor(name);
+                            model.gen_voices[name + 11] = {};
+                            continue;
+                        }
                         if (strncmp(name, "voice.", 6) != 0) {
                             continue;
                         }
